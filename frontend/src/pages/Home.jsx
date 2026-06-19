@@ -56,12 +56,15 @@ export default function Home() {
           </p>
 
           <div className="mt-12 flex flex-wrap items-center gap-4">
-            <a href="#story" data-testid="hero-explore-btn" className="btn-ghost">
-              Explore the Journey →
-            </a>
-            <Link to="/generate" data-testid="hero-generate-btn" className="btn-solid">
+            <Link to="/decisions" data-testid="hero-journal-btn" className="btn-solid">
+              Begin your journal
+            </Link>
+            <Link to="/generate" data-testid="hero-generate-btn" className="btn-ghost">
               Generate My Compass
             </Link>
+            <a href="#story" data-testid="hero-explore-btn" className="text-sm text-paper-muted hover:text-paper transition-colors ml-2">
+              or explore the journey →
+            </a>
           </div>
         </motion.div>
 

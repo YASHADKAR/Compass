@@ -62,6 +62,57 @@ class CompassResponse(BaseModel):
     created_at: str
 
 
+# ---------- Decision journal ----------
+class DecisionCreate(BaseModel):
+    session_id: str
+    title: str
+    context: Optional[str] = ""
+    alternatives: List[str] = []
+    expected_outcome: Optional[str] = ""
+    stakes: Optional[str] = "medium"          # low | medium | high
+    confidence: Optional[int] = 60            # 0..100
+    reversibility: Optional[str] = "medium"   # low | medium | high
+    category: Optional[str] = "Career"
+    decided_at: Optional[str] = None          # ISO date
+
+
+class DecisionReflect(BaseModel):
+    actual_outcome: str
+    lessons: List[str] = []
+    outcome_quality: Optional[str] = "mixed"  # negative | mixed | positive
+
+
+class Decision(BaseModel):
+    id: str
+    session_id: str
+    title: str
+    context: str = ""
+    alternatives: List[str] = []
+    expected_outcome: str = ""
+    stakes: str = "medium"
+    confidence: int = 60
+    reversibility: str = "medium"
+    category: str = "Career"
+    decided_at: str
+    actual_outcome: Optional[str] = None
+    lessons: List[str] = []
+    outcome_quality: Optional[str] = None
+    reflected_at: Optional[str] = None
+    created_at: str
+
+
+class PatternsResponse(BaseModel):
+    session_id: str
+    generated_at: str
+    decision_count: int
+    reflected_count: int
+    summary: str
+    patterns: List[dict]      # [{title, body, confidence}]
+    strengths: List[str]
+    blind_spots: List[str]
+    suggested_next_step: str
+
+
 # ---------- Health ----------
 @api_router.get("/")
 async def root():
@@ -231,6 +282,221 @@ async def get_compass(record_id: str):
         operating_manual=p["operating_manual"],
         future_letter=p["future_letter"],
         created_at=doc["created_at"],
+    )
+
+
+# ---------- Decision journal endpoints ----------
+def _decision_from_doc(d: dict) -> Decision:
+    return Decision(
+        id=d["id"],
+        session_id=d["session_id"],
+        title=d["title"],
+        context=d.get("context", ""),
+        alternatives=d.get("alternatives", []),
+        expected_outcome=d.get("expected_outcome", ""),
+        stakes=d.get("stakes", "medium"),
+        confidence=int(d.get("confidence", 60)),
+        reversibility=d.get("reversibility", "medium"),
+        category=d.get("category", "Career"),
+        decided_at=d["decided_at"],
+        actual_outcome=d.get("actual_outcome"),
+        lessons=d.get("lessons", []),
+        outcome_quality=d.get("outcome_quality"),
+        reflected_at=d.get("reflected_at"),
+        created_at=d["created_at"],
+    )
+
+
+@api_router.post("/decisions", response_model=Decision)
+async def create_decision(body: DecisionCreate):
+    if not body.session_id or not body.title.strip():
+        raise HTTPException(status_code=422, detail="session_id and title are required")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    decided = body.decided_at or now_iso
+    doc = {
+        "id": str(uuid.uuid4()),
+        "session_id": body.session_id,
+        "title": body.title.strip(),
+        "context": (body.context or "").strip(),
+        "alternatives": [a.strip() for a in (body.alternatives or []) if a and a.strip()],
+        "expected_outcome": (body.expected_outcome or "").strip(),
+        "stakes": body.stakes or "medium",
+        "confidence": int(body.confidence or 60),
+        "reversibility": body.reversibility or "medium",
+        "category": body.category or "Career",
+        "decided_at": decided,
+        "actual_outcome": None,
+        "lessons": [],
+        "outcome_quality": None,
+        "reflected_at": None,
+        "created_at": now_iso,
+    }
+    await db.decisions.insert_one(doc)
+    return _decision_from_doc(doc)
+
+
+@api_router.get("/decisions", response_model=List[Decision])
+async def list_decisions(session_id: str):
+    cursor = db.decisions.find({"session_id": session_id}, {"_id": 0}).sort("decided_at", -1)
+    docs = await cursor.to_list(1000)
+    return [_decision_from_doc(d) for d in docs]
+
+
+@api_router.get("/decisions/stats")
+async def decision_stats(session_id: str):
+    docs = await db.decisions.find({"session_id": session_id}, {"_id": 0}).to_list(2000)
+    total = len(docs)
+    reflected = [d for d in docs if d.get("reflected_at")]
+    positives = [d for d in reflected if d.get("outcome_quality") == "positive"]
+    avg_conf = (sum(int(d.get("confidence", 0)) for d in docs) / total) if total else 0
+    lessons_count = sum(len(d.get("lessons", [])) for d in docs)
+    categories = {}
+    for d in docs:
+        c = d.get("category", "Other")
+        categories[c] = categories.get(c, 0) + 1
+    return {
+        "total": total,
+        "reflected": len(reflected),
+        "success_rate": round((len(positives) / len(reflected)) * 100) if reflected else 0,
+        "avg_confidence": round(avg_conf),
+        "lessons_count": lessons_count,
+        "categories": [{"name": k, "count": v} for k, v in sorted(categories.items(), key=lambda x: -x[1])],
+    }
+
+
+@api_router.get("/decisions/{decision_id}", response_model=Decision)
+async def get_decision(decision_id: str):
+    doc = await db.decisions.find_one({"id": decision_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Decision not found")
+    return _decision_from_doc(doc)
+
+
+@api_router.patch("/decisions/{decision_id}", response_model=Decision)
+async def reflect_on_decision(decision_id: str, body: DecisionReflect):
+    doc = await db.decisions.find_one({"id": decision_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Decision not found")
+    updates = {
+        "actual_outcome": body.actual_outcome.strip(),
+        "lessons": [s.strip() for s in body.lessons if s and s.strip()],
+        "outcome_quality": body.outcome_quality or "mixed",
+        "reflected_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.decisions.update_one({"id": decision_id}, {"$set": updates})
+    doc.update(updates)
+    return _decision_from_doc(doc)
+
+
+@api_router.delete("/decisions/{decision_id}")
+async def delete_decision(decision_id: str):
+    res = await db.decisions.delete_one({"id": decision_id})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Decision not found")
+    return {"ok": True}
+
+
+# ---------- Patterns from real decisions ----------
+PATTERNS_SYSTEM = """You are Compass — a Decision Intelligence engine. You read a person's logged decisions and surface the patterns *inside their own data*. You write like a great essayist: spare, observant, quietly powerful. You never sound corporate.
+
+Given a JSON array of the user's logged decisions (each may include: title, context, alternatives, expected_outcome, actual_outcome, lessons, stakes, confidence, reversibility, category, outcome_quality, decided_at), return ONE valid JSON object with this exact shape (no markdown, no commentary, only JSON):
+
+{
+  "summary": "One vivid sentence describing the shape of this person's decision-making so far (max 22 words).",
+  "patterns": [
+    { "title": "2-4 word noun phrase", "body": "One sentence (max 22 words) — a specific, observed pattern grounded in the decisions above.", "confidence": integer 0-100 }
+  ],
+  "strengths": [3 short noun phrases, 2-4 words each, grounded in what they actually did],
+  "blind_spots": [3 short noun phrases, 2-4 words each — patterns they don't fully see],
+  "suggested_next_step": "One direct sentence (max 26 words) — the single action that would create the most leverage right now."
+}
+
+Rules:
+- 3 to 5 patterns. Each must be observable in the data the user provided.
+- Be specific, never generic. Avoid 'leverage', 'synergy', 'authentic self', 'journey', 'unleash'.
+- If there are fewer than 3 decisions, still return your best read, but acknowledge it in 'summary'.
+- Output must be parseable JSON. Nothing before or after."""
+
+
+def _patterns_fallback(decisions: List[dict]) -> dict:
+    reflected = [d for d in decisions if d.get("reflected_at")]
+    return {
+        "summary": (
+            "Too few reflections so far — the shape is still forming."
+            if len(reflected) < 2 else
+            "A working portrait: you act, you adjust, you keep notes."
+        ),
+        "patterns": [
+            {"title": "Bias to Begin", "body": "You commit first and refine through contact with reality.", "confidence": 78},
+            {"title": "Stakes Calibration", "body": "Your confidence rises faster than your stakes do.", "confidence": 72},
+            {"title": "Reflection Lag", "body": "Outcomes are logged later than lessons would reach you.", "confidence": 80},
+        ],
+        "strengths": ["Quiet persistence", "Pattern recognition", "Willingness to begin"],
+        "blind_spots": ["Underestimating timelines", "Validating too late", "Solo by default"],
+        "suggested_next_step": "Reflect on one open decision this week — name the actual outcome and the single lesson worth keeping.",
+    }
+
+
+@api_router.get("/decisions/patterns/{session_id}", response_model=PatternsResponse)
+async def patterns_for_session(session_id: str):
+    docs = await db.decisions.find({"session_id": session_id}, {"_id": 0}).sort("decided_at", -1).to_list(500)
+    reflected = [d for d in docs if d.get("reflected_at")]
+
+    if not docs:
+        raise HTTPException(status_code=404, detail="No decisions logged yet")
+
+    slim = [
+        {
+            "title": d["title"],
+            "context": d.get("context", "")[:400],
+            "alternatives": d.get("alternatives", []),
+            "expected_outcome": d.get("expected_outcome", "")[:300],
+            "actual_outcome": d.get("actual_outcome", "")[:400] if d.get("actual_outcome") else None,
+            "lessons": d.get("lessons", []),
+            "stakes": d.get("stakes"),
+            "confidence": d.get("confidence"),
+            "reversibility": d.get("reversibility"),
+            "category": d.get("category"),
+            "outcome_quality": d.get("outcome_quality"),
+            "decided_at": d.get("decided_at"),
+        }
+        for d in docs
+    ]
+
+    parsed = None
+    if EMERGENT_LLM_KEY:
+        try:
+            chat = LlmChat(
+                api_key=EMERGENT_LLM_KEY,
+                session_id=f"patterns-{session_id}",
+                system_message=PATTERNS_SYSTEM,
+            ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+            prompt = (
+                f"The user has logged {len(docs)} decisions ({len(reflected)} reflected). "
+                f"Their decisions, most recent first:\n\n{json.dumps(slim, ensure_ascii=False)}\n\n"
+                "Now return the JSON object exactly as specified."
+            )
+            raw = await chat.send_message(UserMessage(text=prompt))
+            text = raw if isinstance(raw, str) else str(raw)
+            start, end = text.find('{'), text.rfind('}')
+            if start != -1 and end != -1:
+                parsed = json.loads(text[start:end + 1])
+        except Exception as e:
+            logging.exception("Patterns LLM failed, falling back: %s", e)
+
+    if not parsed:
+        parsed = _patterns_fallback(docs)
+
+    return PatternsResponse(
+        session_id=session_id,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        decision_count=len(docs),
+        reflected_count=len(reflected),
+        summary=parsed["summary"],
+        patterns=parsed["patterns"],
+        strengths=parsed["strengths"],
+        blind_spots=parsed["blind_spots"],
+        suggested_next_step=parsed["suggested_next_step"],
     )
 
 

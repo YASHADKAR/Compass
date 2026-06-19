@@ -3,6 +3,10 @@ import "@/App.css";
 import Home from "@/pages/Home";
 import Generate from "@/pages/Generate";
 import Result from "@/pages/Result";
+import DecisionsIndex from "@/pages/DecisionsIndex";
+import DecisionNew from "@/pages/DecisionNew";
+import DecisionDetailPage from "@/pages/DecisionDetailPage";
+import Patterns from "@/pages/Patterns";
 import Grain from "@/components/Grain";
 
 function App() {
@@ -14,6 +18,10 @@ function App() {
           <Route path="/" element={<Home />} />
           <Route path="/generate" element={<Generate />} />
           <Route path="/compass/:id" element={<Result />} />
+          <Route path="/decisions" element={<DecisionsIndex />} />
+          <Route path="/decisions/new" element={<DecisionNew />} />
+          <Route path="/decisions/:id" element={<DecisionDetailPage />} />
+          <Route path="/patterns" element={<Patterns />} />
         </Routes>
       </BrowserRouter>
     </div>

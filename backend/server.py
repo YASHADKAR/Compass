@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Cookie, Header
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,10 +6,11 @@ import os
 import json
 import logging
 import uuid
+import httpx
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from emergentintegrations.llm.chat import LlmChat, UserMessage
 
@@ -23,6 +24,8 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+EMERGENT_AUTH_SESSION_URL = "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data"
+SESSION_DAYS = 7
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -608,13 +611,281 @@ async def patterns_for_session(session_id: str):
     )
 
 
+# ---------- Auth (Emergent-managed Google) ----------
+# REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
+
+class User(BaseModel):
+    user_id: str
+    email: str
+    name: str
+    picture: Optional[str] = None
+    created_at: str
+
+
+class AuthSessionRequest(BaseModel):
+    session_id: str
+    anon_session_id: Optional[str] = None  # browser's pre-login session for migration
+
+
+async def _current_user(
+    session_token: Optional[str],
+    authorization: Optional[str],
+) -> Optional[dict]:
+    """Resolve a user from the session_token cookie or 'Authorization: Bearer ...' header."""
+    token = session_token
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        return None
+    sess = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
+    if not sess:
+        return None
+    expires_at = sess.get("expires_at")
+    if isinstance(expires_at, str):
+        expires_at = datetime.fromisoformat(expires_at)
+    if expires_at and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at and expires_at < datetime.now(timezone.utc):
+        return None
+    user = await db.users.find_one({"user_id": sess["user_id"]}, {"_id": 0})
+    return user
+
+
+async def _migrate_anon_data(anon_session_id: str, user_id: str) -> dict:
+    """Reassign decisions, compass_results, and check_ins from anon → user."""
+    if not anon_session_id or anon_session_id == user_id:
+        return {"decisions": 0, "compass_results": 0, "check_ins": 0}
+    decisions_res = await db.decisions.update_many(
+        {"session_id": anon_session_id},
+        {"$set": {"session_id": user_id, "user_id": user_id}},
+    )
+    compass_res = await db.compass_results.update_many(
+        {"session_id": anon_session_id},
+        {"$set": {"session_id": user_id, "user_id": user_id}},
+    )
+    checkin_res = await db.check_ins.update_many(
+        {"session_id": anon_session_id},
+        {"$set": {"session_id": user_id, "user_id": user_id}},
+    )
+    return {
+        "decisions": decisions_res.modified_count,
+        "compass_results": compass_res.modified_count,
+        "check_ins": checkin_res.modified_count,
+    }
+
+
+@api_router.post("/auth/session")
+async def auth_session(body: AuthSessionRequest, response: Response):
+    """Exchange Emergent's session_id for a session_token, set cookie, return user."""
+    if not body.session_id:
+        raise HTTPException(status_code=400, detail="session_id required")
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as ac:
+            r = await ac.get(EMERGENT_AUTH_SESSION_URL, headers={"X-Session-ID": body.session_id})
+            if r.status_code != 200:
+                raise HTTPException(status_code=401, detail="Invalid session_id")
+            data = r.json()
+    except httpx.HTTPError as e:
+        logging.exception("Emergent auth exchange failed: %s", e)
+        raise HTTPException(status_code=502, detail="Auth provider unreachable")
+
+    email = (data.get("email") or "").lower()
+    name = data.get("name") or email.split("@")[0]
+    picture = data.get("picture")
+    session_token = data.get("session_token") or str(uuid.uuid4())
+
+    # Upsert user — keyed by email
+    existing = await db.users.find_one({"email": email}, {"_id": 0})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if existing:
+        user_id = existing["user_id"]
+        await db.users.update_one(
+            {"user_id": user_id},
+            {"$set": {"name": name, "picture": picture}},
+        )
+    else:
+        user_id = f"user_{uuid.uuid4().hex[:12]}"
+        await db.users.insert_one(
+            {
+                "user_id": user_id,
+                "email": email,
+                "name": name,
+                "picture": picture,
+                "created_at": now_iso,
+            }
+        )
+
+    expires_at = datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)
+    await db.user_sessions.insert_one(
+        {
+            "session_token": session_token,
+            "user_id": user_id,
+            "expires_at": expires_at,
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+
+    # Migrate any anonymous data the browser created pre-login
+    migrated = await _migrate_anon_data(body.anon_session_id or "", user_id)
+
+    response.set_cookie(
+        key="session_token",
+        value=session_token,
+        max_age=SESSION_DAYS * 24 * 3600,
+        httponly=True,
+        secure=True,
+        samesite="none",
+        path="/",
+    )
+
+    return {
+        "user": {
+            "user_id": user_id,
+            "email": email,
+            "name": name,
+            "picture": picture,
+            "created_at": existing["created_at"] if existing else now_iso,
+        },
+        "migrated": migrated,
+    }
+
+
+@api_router.get("/auth/me")
+async def auth_me(
+    session_token: Optional[str] = Cookie(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    user = await _current_user(session_token, authorization)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return {
+        "user_id": user["user_id"],
+        "email": user["email"],
+        "name": user["name"],
+        "picture": user.get("picture"),
+        "created_at": user.get("created_at"),
+    }
+
+
+@api_router.post("/auth/logout")
+async def auth_logout(
+    response: Response,
+    session_token: Optional[str] = Cookie(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    token = session_token
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    if token:
+        await db.user_sessions.delete_one({"session_token": token})
+    response.delete_cookie("session_token", path="/")
+    return {"ok": True}
+
+
+# ---------- Daily check-in ----------
+class CheckInCreate(BaseModel):
+    session_id: str
+    answers: dict           # { question_key: answer (str) }
+    skipped: bool = False
+
+
+class CheckIn(BaseModel):
+    id: str
+    session_id: str
+    user_id: Optional[str] = None
+    date: str               # YYYY-MM-DD (UTC)
+    answers: dict
+    skipped: bool
+    created_at: str
+
+
+CHECKIN_QUESTIONS = [
+    {
+        "key": "mood",
+        "type": "mcq",
+        "eyebrow": "today · in a word",
+        "question": "How is your day landing?",
+        "options": ["Sharp.", "Steady.", "Heavy.", "Restless."],
+    },
+    {
+        "key": "decision_pending",
+        "type": "mcq",
+        "eyebrow": "open loops",
+        "question": "Any decision sitting in your chest right now?",
+        "options": ["Yes — a small one.", "Yes — a big one.", "No, just noise.", "I'm not sure."],
+    },
+    {
+        "key": "reflection",
+        "type": "text",
+        "eyebrow": "one line",
+        "question": "What's one thing you noticed today?",
+        "placeholder": "Even a sentence. Whatever you'd tell a friend on the phone.",
+    },
+]
+
+
+def _today_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+@api_router.get("/checkins/questions")
+async def get_checkin_questions():
+    return {"questions": CHECKIN_QUESTIONS}
+
+
+@api_router.get("/checkins/today")
+async def get_today_checkin(session_id: str):
+    today = _today_str()
+    doc = await db.check_ins.find_one(
+        {"session_id": session_id, "date": today},
+        {"_id": 0},
+    )
+    return {"completed": bool(doc), "date": today, "checkin": doc}
+
+
+@api_router.post("/checkins", response_model=CheckIn)
+async def create_checkin(body: CheckInCreate, request: Request):
+    if not body.session_id:
+        raise HTTPException(status_code=422, detail="session_id required")
+    user = await _current_user(
+        request.cookies.get("session_token"),
+        request.headers.get("authorization"),
+    )
+    now = datetime.now(timezone.utc)
+    today = _today_str()
+    doc = {
+        "id": str(uuid.uuid4()),
+        "session_id": body.session_id,
+        "user_id": user["user_id"] if user else None,
+        "date": today,
+        "answers": body.answers or {},
+        "skipped": bool(body.skipped),
+        "created_at": now.isoformat(),
+    }
+    # Upsert today's check-in (one per session per day)
+    await db.check_ins.update_one(
+        {"session_id": body.session_id, "date": today},
+        {"$set": doc},
+        upsert=True,
+    )
+    return CheckIn(**doc)
+
+
+@api_router.get("/checkins")
+async def list_checkins(session_id: str, limit: int = 30):
+    cursor = db.check_ins.find({"session_id": session_id}, {"_id": 0}).sort("date", -1).limit(limit)
+    docs = await cursor.to_list(limit)
+    return {"items": docs}
+
+
 # include router
 app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origin_regex=".*",
     allow_methods=["*"],
     allow_headers=["*"],
 )

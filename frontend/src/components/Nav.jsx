@@ -29,10 +29,10 @@ export default function Nav() {
         </Link>
 
         <nav className="hidden md:flex items-center gap-10 text-sm text-paper-muted">
+          <Link to="/story" data-testid="nav-story" className="hover:text-paper transition-colors">Story</Link>
+          <Link to="/guest" data-testid="nav-guest" className="hover:text-paper transition-colors">Case study</Link>
           <Link to="/decisions" data-testid="nav-journal" className="hover:text-paper transition-colors">Journal</Link>
           <Link to="/patterns" data-testid="nav-patterns-link" className="hover:text-paper transition-colors">Patterns</Link>
-          <a href="/#manual" data-testid="nav-manual" className="hover:text-paper transition-colors">Manual</a>
-          <a href="/#journey" data-testid="nav-journey" className="hover:text-paper transition-colors">Journey</a>
         </nav>
 
         <div className="flex items-center gap-3">

@@ -41,7 +41,15 @@ class TestHealth:
 # ---------- Compass Generation ----------
 class TestCompassGenerate:
     def test_generate_returns_full_response(self, session, valid_payload):
-        r = session.post(f"{API}/compass/generate", json=valid_payload, timeout=LLM_TIMEOUT)
+        payload_with_mcq = {
+            **valid_payload,
+            "mcq_under_pressure": "Focus narrows and I move",
+            "mcq_regret_pattern": "Waited too long to act",
+            "mcq_failure_response": "Quietly debrief, then try again",
+            "mcq_best_decisions": "A conversation with someone honest",
+            "mcq_risk_relationship": "I lean in when stakes feel meaningful",
+        }
+        r = session.post(f"{API}/compass/generate", json=payload_with_mcq, timeout=LLM_TIMEOUT)
         assert r.status_code == 200, r.text
         data = r.json()
 
@@ -67,8 +75,49 @@ class TestCompassGenerate:
             assert key in om, f"missing operating_manual.{key}"
             assert isinstance(om[key], list) and len(om[key]) >= 1
 
+        # ---- Rich map fields ----
+        assert isinstance(data.get("headline"), str) and len(data["headline"]) > 3
+        assert isinstance(data.get("decision_climate"), str) and len(data["decision_climate"]) > 3
+
+        dm = data.get("decision_metrics")
+        assert isinstance(dm, dict)
+        for k in ("clarity", "courage", "reflection", "openness", "conviction"):
+            assert k in dm, f"missing decision_metrics.{k}"
+            assert isinstance(dm[k], int) and 0 <= dm[k] <= 100
+
+        cd = data.get("category_distribution")
+        assert isinstance(cd, list) and len(cd) == 5
+        for item in cd:
+            assert "name" in item and "weight" in item
+            assert isinstance(item["weight"], int)
+
+        st = data.get("strength_trajectory")
+        assert isinstance(st, list) and len(st) == 4
+        for item in st:
+            assert "label" in item and "current" in item
+            assert isinstance(item["current"], int)
+
+        ga = data.get("growth_arc")
+        assert isinstance(ga, list) and len(ga) == 5
+        for item in ga:
+            assert "label" in item and "value" in item
+
+        co = data.get("constellation")
+        assert isinstance(co, list) and len(co) == 10
+        kinds = {item["kind"] for item in co}
+        assert kinds.issubset({"strength", "blind", "pattern"})
+
         # store for later tests
         pytest.compass_record = data
+
+    def test_generate_without_mcq_still_succeeds(self, session, valid_payload):
+        """MCQ fields are optional — payload without them must still return rich response."""
+        r = session.post(f"{API}/compass/generate", json=valid_payload, timeout=LLM_TIMEOUT)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert isinstance(data.get("headline"), str)
+        assert isinstance(data.get("decision_metrics"), dict)
+        assert isinstance(data.get("constellation"), list) and len(data["constellation"]) == 10
 
     def test_get_by_id_returns_same_record(self, session):
         record = getattr(pytest, "compass_record", None)

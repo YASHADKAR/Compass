@@ -1,6 +1,8 @@
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import "@/App.css";
 import Home from "@/pages/Home";
+import Story from "@/pages/Story";
+import Guest from "@/pages/Guest";
 import Generate from "@/pages/Generate";
 import Result from "@/pages/Result";
 import DecisionsIndex from "@/pages/DecisionsIndex";
@@ -16,6 +18,9 @@ function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<Home />} />
+          <Route path="/story" element={<Story />} />
+          <Route path="/story/:chapter" element={<Story />} />
+          <Route path="/guest" element={<Guest />} />
           <Route path="/generate" element={<Generate />} />
           <Route path="/compass/:id" element={<Result />} />
           <Route path="/decisions" element={<DecisionsIndex />} />

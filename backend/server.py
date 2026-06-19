@@ -47,6 +47,12 @@ class CompassRequest(BaseModel):
     struggling_with: str
     greatest_strength: str
     challenge: str
+    # Optional MCQ answers (label strings) — present for the richer flow
+    mcq_under_pressure: Optional[str] = None
+    mcq_regret_pattern: Optional[str] = None
+    mcq_failure_response: Optional[str] = None
+    mcq_best_decisions: Optional[str] = None
+    mcq_risk_relationship: Optional[str] = None
 
 
 class CompassResponse(BaseModel):
@@ -59,6 +65,14 @@ class CompassResponse(BaseModel):
     suggested_next_step: str
     operating_manual: dict
     future_letter: str
+    # Rich map (optional — present when LLM returned full payload)
+    headline: Optional[str] = None
+    decision_climate: Optional[str] = None
+    decision_metrics: Optional[dict] = None       # {clarity, courage, reflection, openness, conviction} 0-100
+    category_distribution: Optional[List[dict]] = None  # [{name, weight}]
+    strength_trajectory: Optional[List[dict]] = None    # [{label, current}]
+    growth_arc: Optional[List[dict]] = None             # [{year/label, value}]
+    constellation: Optional[List[dict]] = None          # [{label, kind: 'strength'|'blind'|'pattern'}]
     created_at: str
 
 
@@ -140,12 +154,14 @@ async def get_status_checks():
 # ---------- Compass AI ----------
 COMPASS_SYSTEM = """You are Compass — a Decision Intelligence engine. You read a person's reflections and reveal hidden patterns in their decisions, behaviors, and growth trajectory. You write with the cadence of a great essayist: spare, observant, and quietly powerful. You never use bullet-list voice. You never sound corporate. You are warm but never sentimental.
 
-You will be given five short reflections from a user. Analyze them carefully and return a single valid JSON object with this exact shape (no markdown, no commentary, only JSON):
+You will receive five open-ended reflections and five multiple-choice signals from a user. Analyze them carefully and return a single valid JSON object with this exact shape (no markdown, no commentary, only JSON):
 
 {
-  "strengths": [3 short noun phrases, 2-4 words each — the qualities the user is unknowingly drawing on],
-  "blind_spots": [3 short noun phrases, 2-4 words each — patterns they don't fully see in themselves],
+  "headline": "A 4–9 word editorial title for this person's current chapter. No quotes. Sentence case.",
+  "decision_climate": "Two words capturing their current decision climate (e.g. 'patient builder', 'restless cartographer', 'quiet contender').",
   "decision_style": "One vivid sentence describing how this person makes decisions (max 22 words).",
+  "strengths": [3 short noun phrases, 2-4 words each — qualities they're unknowingly drawing on],
+  "blind_spots": [3 short noun phrases, 2-4 words each — patterns they don't fully see],
   "growth_opportunities": [3 short imperative phrases, 4-8 words each — practical next horizons],
   "suggested_next_step": "One direct sentence (max 26 words) — the single action that would create the most leverage right now.",
   "operating_manual": {
@@ -154,12 +170,38 @@ You will be given five short reflections from a user. Analyze them carefully and
     "hidden_strengths": [3 single-word or two-word qualities],
     "decision_patterns": [3 short observations, 5-9 words each]
   },
+  "decision_metrics": {
+    "clarity": integer 0-100,
+    "courage": integer 0-100,
+    "reflection": integer 0-100,
+    "openness": integer 0-100,
+    "conviction": integer 0-100
+  },
+  "category_distribution": [
+    { "name": one of "Career" | "Learning" | "Relationships" | "Money" | "Health" | "Identity" | "Creativity",
+      "weight": integer 5-40 }
+  ],
+  "strength_trajectory": [
+    { "label": "single word", "current": integer 30-95 }
+  ],
+  "growth_arc": [
+    { "label": "Then" | "Last year" | "Now" | "Soon" | "Later", "value": integer 0-100 }
+  ],
+  "constellation": [
+    { "label": "1-3 word noun phrase", "kind": "strength" | "blind" | "pattern" }
+  ],
   "future_letter": "A 110–150 word letter from the user's future self to their present self. Address them as 'You'. Reference at least one specific detail from their reflections. Quiet, cinematic, true. No clichés. No 'dear self'. End with a single short line that lands like a held breath."
 }
 
+Constraints on the data arrays:
+- category_distribution: exactly 5 entries, weights should sum to about 100, ordered by weight desc.
+- strength_trajectory: exactly 4 entries, labels are single words like "Clarity", "Courage", "Patience", "Resolve" — pick four that fit *this* person.
+- growth_arc: exactly 5 entries, labels in order: "Then", "Last year", "Now", "Soon", "Later". Values trend upward but can dip.
+- constellation: exactly 10 entries — 4 strength, 3 blind, 3 pattern. Each label distinct, drawn from your analysis.
+
 Rules:
 - Use only what the user gave you. Do not invent biography.
-- Be specific, never generic. Avoid words like 'leverage', 'synergy', 'authentic self', 'journey', 'unleash'.
+- Be specific, never generic. Avoid 'leverage', 'synergy', 'authentic self', 'journey', 'unleash'.
 - Write like Joan Didion edited by a product designer.
 - Output must be parseable JSON. Nothing before or after."""
 
@@ -167,9 +209,11 @@ Rules:
 def _fallback_compass(req: CompassRequest) -> dict:
     """Deterministic fallback if the LLM call fails — keeps the experience intact."""
     return {
+        "headline": "The shape underneath the noise",
+        "decision_climate": "patient builder",
+        "decision_style": "You decide by motion — committing first and letting reality refine the shape afterwards.",
         "strengths": ["Quiet persistence", "Pattern recognition", "Willingness to begin"],
         "blind_spots": ["Underestimating timelines", "Validating too late", "Carrying decisions alone"],
-        "decision_style": "You decide by motion — committing first and letting reality refine the shape afterwards.",
         "growth_opportunities": [
             "Test assumptions before scaling them",
             "Invite a single trusted reader earlier",
@@ -194,6 +238,41 @@ def _fallback_compass(req: CompassRequest) -> dict:
                 "Testing an assumption early saves a quarter",
             ],
         },
+        "decision_metrics": {
+            "clarity": 64, "courage": 72, "reflection": 58, "openness": 78, "conviction": 66,
+        },
+        "category_distribution": [
+            {"name": "Career", "weight": 30},
+            {"name": "Learning", "weight": 24},
+            {"name": "Identity", "weight": 18},
+            {"name": "Relationships", "weight": 16},
+            {"name": "Money", "weight": 12},
+        ],
+        "strength_trajectory": [
+            {"label": "Clarity", "current": 62},
+            {"label": "Courage", "current": 74},
+            {"label": "Patience", "current": 58},
+            {"label": "Resolve", "current": 80},
+        ],
+        "growth_arc": [
+            {"label": "Then", "value": 28},
+            {"label": "Last year", "value": 42},
+            {"label": "Now", "value": 64},
+            {"label": "Soon", "value": 78},
+            {"label": "Later", "value": 88},
+        ],
+        "constellation": [
+            {"label": "Curiosity", "kind": "strength"},
+            {"label": "Initiative", "kind": "strength"},
+            {"label": "Resilience", "kind": "strength"},
+            {"label": "Builder mindset", "kind": "strength"},
+            {"label": "Overcommitting", "kind": "blind"},
+            {"label": "Delayed validation", "kind": "blind"},
+            {"label": "Solo by default", "kind": "blind"},
+            {"label": "Persistence effect", "kind": "pattern"},
+            {"label": "Mentorship multiplier", "kind": "pattern"},
+            {"label": "Builder mindset", "kind": "pattern"},
+        ],
         "future_letter": (
             "You will not remember most of this year. You will remember the night you almost stopped, "
             "and the small decision that came after it. The thing you are struggling with now — "
@@ -210,13 +289,28 @@ async def generate_compass(req: CompassRequest):
     session_id = req.session_id or str(uuid.uuid4())
     record_id = str(uuid.uuid4())
 
+    mcq_block = ""
+    mcq_pairs = [
+        ("Under pressure, they say they:", req.mcq_under_pressure),
+        ("Their biggest regret pattern:", req.mcq_regret_pattern),
+        ("When something fails, they tend to:", req.mcq_failure_response),
+        ("Most of their best decisions came from:", req.mcq_best_decisions),
+        ("Their relationship with risk:", req.mcq_risk_relationship),
+    ]
+    mcq_present = [(k, v) for k, v in mcq_pairs if v]
+    if mcq_present:
+        mcq_block = "\n\nFive multiple-choice signals (their own selection):\n" + "\n".join(
+            f"- {k} {v}" for k, v in mcq_present
+        )
+
     user_prompt = (
         "Five reflections from the user. Read them carefully.\n\n"
         f"1. What they are trying to achieve right now:\n{req.achieving}\n\n"
         f"2. An important decision they made recently:\n{req.recent_decision}\n\n"
         f"3. A decision they are struggling with now:\n{req.struggling_with}\n\n"
         f"4. Their greatest strength (in their own words):\n{req.greatest_strength}\n\n"
-        f"5. The challenge that holds them back most often:\n{req.challenge}\n\n"
+        f"5. The challenge that holds them back most often:\n{req.challenge}"
+        f"{mcq_block}\n\n"
         "Now return the JSON object exactly as specified."
     )
 
@@ -261,6 +355,13 @@ async def generate_compass(req: CompassRequest):
         suggested_next_step=parsed["suggested_next_step"],
         operating_manual=parsed["operating_manual"],
         future_letter=parsed["future_letter"],
+        headline=parsed.get("headline"),
+        decision_climate=parsed.get("decision_climate"),
+        decision_metrics=parsed.get("decision_metrics"),
+        category_distribution=parsed.get("category_distribution"),
+        strength_trajectory=parsed.get("strength_trajectory"),
+        growth_arc=parsed.get("growth_arc"),
+        constellation=parsed.get("constellation"),
         created_at=doc["created_at"],
     )
 
@@ -281,6 +382,13 @@ async def get_compass(record_id: str):
         suggested_next_step=p["suggested_next_step"],
         operating_manual=p["operating_manual"],
         future_letter=p["future_letter"],
+        headline=p.get("headline"),
+        decision_climate=p.get("decision_climate"),
+        decision_metrics=p.get("decision_metrics"),
+        category_distribution=p.get("category_distribution"),
+        strength_trajectory=p.get("strength_trajectory"),
+        growth_arc=p.get("growth_arc"),
+        constellation=p.get("constellation"),
         created_at=doc["created_at"],
     )
 

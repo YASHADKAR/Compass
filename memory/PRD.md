@@ -35,7 +35,11 @@ Stack: FastAPI + MongoDB + React + Framer Motion. Claude Sonnet 4.5 via emergent
 - Claude Sonnet 4.5 personalized analysis returning JSON (strengths, blind spots, decision style, growth, next step, mini operating manual, future letter)
 - Session-anonymous persistence in Mongo, deep-linkable result pages
 - Premium typography, color, motion system per design guidelines
-- Tested end-to-end (backend 6/6 pytest passing, all frontend critical flows green)
+- Decision Journal: log decisions with stakes/reversibility/confidence/category, return later to reflect with actual outcome + lessons, AI-surfaced patterns from the user's own logged data
+- **Multi-page restructure (Iter 3):** Home is a focused landing with "Three doors". Long-scroll content is now split into routes: `/story/:chapter` (5 chapters with chapter rail, prev/next + arrow-key navigation, smooth blur-to-focus transitions) and `/guest` (Aarav case study).
+- **MCQ flow (Iter 3):** Generate now has 10 steps — 5 open reflections + 5 multiple-choice signals (under-pressure, regret pattern, failure response, source of best decisions, relationship with risk). MCQs auto-advance.
+- **Rich personalized map result (Iter 3):** `/compass/:id` now renders a full map: headline, decision climate, 5 decision metrics, growth arc chart, category distribution, strength trajectory, constellation viz, strengths/blind/growth columns, suggested next step, mini operating manual, future letter, and a heartfelt "A note from Yash".
+- Tested end-to-end (Iter 3: backend 27/27, frontend 41/41 critical flows green)
 
 ## Backlog
 - P1: Email capture to save & revisit a Compass across sessions
